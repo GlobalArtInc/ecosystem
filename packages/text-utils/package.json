@@ -29,7 +29,7 @@
   },
   "dependencies": {
     "rimraf": "^6.1.3",
-    "tldts": "7.5.5"
+    "tldts": "7.6.2"
   },
   "devDependencies": {
     "prettier": "3.10.1",
