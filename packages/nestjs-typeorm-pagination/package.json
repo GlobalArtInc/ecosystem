@@ -59,7 +59,7 @@
     "@types/node": "26.6.11",
     "@typescript-eslint/eslint-plugin": "8.75.0",
     "@typescript-eslint/parser": "8.75.0",
-    "eslint": "10.15.0",
+    "eslint": "10.16.0",
     "eslint-config-prettier": "10.1.9",
     "eslint-plugin-prettier": "^5.5.6",
     "fastify": "^5.8.5",
