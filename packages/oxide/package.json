@@ -43,7 +43,7 @@
   "devDependencies": {
     "@types/node": "26.6.12",
     "prettier": "3.10.3",
-    "tsdown": "0.23.10",
+    "tsdown": "0.23.11",
     "typescript": "^7.0.2"
   },
   "publishConfig": {
