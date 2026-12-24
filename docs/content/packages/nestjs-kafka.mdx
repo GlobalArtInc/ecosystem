@@ -171,7 +171,7 @@ export class AppService implements OnModuleInit {
 | `producerOnlyMode` | `boolean` | `false` | Skip consumer creation |
 | `maxRetries` | `number` | `Infinity` | Max handler retries before sending to DLQ |
 | `deadLetterTopic` | `string` | — | Topic for failed messages after max retries |
-| `shutdownTimeoutMs` | `number` | — | How long `close()` waits for the consumer and producer to disconnect. Reconnects use it too, with `10000` when unset |
+| `shutdownTimeoutMs` | `number` | — | How long `close()` waits in total for running handlers, the final offset commit and the disconnect. Reconnects use it for the disconnect, with `10000` when unset |
 | `handlerTimeoutMs` | `number` | — | Fails a handler that has not finished within this time, so the message goes through the retry/DLQ path instead of blocking the consumer |
 | `rebalanceStallTimeoutMs` | `number` | `2 * maxPollIntervalMs + 60000` (660000 when nothing is configured) | Rebuilds the consumer when no partition assignment arrives within this time after startup or a revoke; `0` disables the watchdog, negative and non-finite values behave like unset. `maxPollIntervalMs` is `consumer.rebalanceTimeout` (it overrides the rdkafka value in `@confluentinc/kafka-javascript`), else `consumerRdKafka.maxPollIntervalMs`, else 300000 |
 
@@ -314,6 +314,9 @@ rdKafka: {
 ### Auto-commit (simple handlers)
 
 When the handler returns without calling `nack()`, the offset is committed automatically.
+Processed offsets are committed once per second, before partitions are revoked and on `close()`.
+Call `app.enableShutdownHooks()` so that `close()` runs on `SIGTERM`; without it the messages of
+the last second are delivered again after a restart.
 
 ```ts
 @EventPattern("payments.processed")

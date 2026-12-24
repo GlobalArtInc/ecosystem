@@ -64,6 +64,20 @@ const positiveNumber = (value: unknown): number | undefined =>
     ? value
     : undefined;
 
+const partitionKey = (topic: string, partition: number): string =>
+  `${topic}:${partition}`;
+
+interface RebalanceAssignmentFns {
+  assign: (assignment: KafkaJS.TopicPartition[]) => void;
+  unassign: (assignment: KafkaJS.TopicPartition[]) => void;
+  assignmentLost?: () => boolean;
+}
+
+interface InFlightMessage {
+  generation: number;
+  handling: Promise<boolean>;
+}
+
 /** NestJS custom transport strategy backed by rdkafka via KafkaJS. */
 export class KafkaStrategy
   extends Server<never, KafkaStatus>
@@ -78,6 +92,11 @@ export class KafkaStrategy
   private rebalanceStallTimer: ReturnType<typeof setTimeout> | undefined;
   private pendingFatal = false;
   private pendingOffsets = new Map<string, KafkaJS.TopicPartitionOffsetAndMetadata>();
+  private readonly inFlight = new Set<InFlightMessage>();
+  private readonly partitionEpochs = new Map<string, number>();
+  private readonly revokingPartitions = new Set<string>();
+  private lastPartitionEpoch = 0;
+  private commitQueue: Promise<void> = Promise.resolve();
   private failureCounts = new Map<string, number>();
   private closed = false;
   private reconnecting = false;
@@ -216,14 +235,12 @@ export class KafkaStrategy
     let assigned = false;
     this.pendingFatal = false;
     this.clearRebalanceStallTimer();
+    this.resetPartitions();
 
     const rebalanceCb = async (
       err: { code: number; message: string },
       assignment: Array<{ topic: string; partition: number }>,
-      assignmentFns: {
-        assign: (a: typeof assignment) => void;
-        unassign: (a: typeof assignment) => void;
-      },
+      assignmentFns: RebalanceAssignmentFns,
     ) => {
       if (!isCurrent()) {
         if (err.code === CODES.ERRORS.ERR__ASSIGN_PARTITIONS) {
@@ -237,15 +254,34 @@ export class KafkaStrategy
         this.rebalancing = true;
         assigned = false;
         this.armRebalanceStallTimer(isCurrent);
-        this.pendingOffsets.clear();
-        this.failureCounts.clear();
         this.logger.log(`Rebalance: revoking ${assignment.length} partition(s), pausing consumption`);
+        const lost = assignmentFns.assignmentLost?.() === true;
+        const keys = assignment.map(({ topic, partition }) =>
+          partitionKey(topic, partition),
+        );
+        if (!lost) {
+          for (const key of keys) this.revokingPartitions.add(key);
+          await this.commitBeforeRevoke(this.consumer, generation);
+        }
+        if (isCurrent()) {
+          const dropped = this.releasePartitions(keys);
+          if (dropped > 0) {
+            this.logger.warn(
+              `Rebalance: ${lost ? "assignment lost, " : ""}not committing offsets of ${dropped} revoked partition(s), their messages will be delivered again`,
+            );
+          }
+        }
         assignmentFns.unassign(assignment);
       } else if (err.code === CODES.ERRORS.ERR__ASSIGN_PARTITIONS) {
         assigned = true;
         this.clearRebalanceStallTimer();
-        this.pendingOffsets.clear();
-        this.failureCounts.clear();
+        const keys = assignment.map(({ topic, partition }) =>
+          partitionKey(topic, partition),
+        );
+        this.releasePartitions(keys);
+        for (const key of keys) {
+          this.partitionEpochs.set(key, ++this.lastPartitionEpoch);
+        }
         this.rebalancing = false;
         this.logger.log(`Rebalance: assigned ${assignment.length} partition(s), resuming consumption`);
         assignmentFns.assign(assignment);
@@ -307,11 +343,9 @@ export class KafkaStrategy
       });
     }
 
-    this.commitTimer = setInterval(async () => {
+    this.commitTimer = setInterval(() => {
       if (this.pendingOffsets.size === 0 || this.rebalancing) return;
-      const offsets = [...this.pendingOffsets.values()];
-      this.pendingOffsets.clear();
-      await this.consumer?.commitOffsets(offsets).catch(() => {});
+      void this.commitPendingOffsets(this.consumer, generation, true);
     }, 1000);
 
     const topics = [...this.messageHandlers.keys()];
@@ -387,8 +421,7 @@ export class KafkaStrategy
     this.logger.warn(`Reconnecting in ${delay}ms (attempt ${attempt})`);
     this._status$.next(Status.DISCONNECTED);
     clearInterval(this.commitTimer);
-    this.pendingOffsets.clear();
-    this.failureCounts.clear();
+    this.resetPartitions();
 
     setTimeout(async () => {
       if (this.closed) return;
@@ -411,17 +444,125 @@ export class KafkaStrategy
 
   public async close(): Promise<void> {
     this.logger.log("Closing Kafka transport...");
+    const timeoutMs = this.options.shutdownTimeoutMs;
+    const deadline =
+      timeoutMs === undefined ? undefined : Date.now() + timeoutMs;
+    const fenced = this.reconnecting;
+    const generation = this.generation;
     this.closed = true;
     this.reconnecting = false;
     this.rebalancing = false;
     this.pendingFatal = false;
     this.clearRebalanceStallTimer();
     clearInterval(this.commitTimer);
-    this.pendingOffsets.clear();
-    this.failureCounts.clear();
+    if (!fenced) {
+      await this.untilDeadline(
+        this.commitPendingOffsets(this.consumer, generation, false),
+        deadline,
+      );
+      await this.untilDeadline(this.settleInFlight(generation), deadline);
+      await this.untilDeadline(
+        this.commitPendingOffsets(this.consumer, generation, false),
+        deadline,
+      );
+    }
+    this.resetPartitions();
 
-    await this.disconnectClients(this.options.shutdownTimeoutMs);
+    await this.disconnectClients(
+      deadline === undefined ? undefined : Math.max(0, deadline - Date.now()),
+    );
     this._status$.next(Status.DISCONNECTED);
+  }
+
+  private async untilDeadline(
+    work: Promise<void>,
+    deadline: number | undefined,
+  ): Promise<void> {
+    if (deadline === undefined) {
+      await work;
+      return;
+    }
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    await Promise.race([
+      work,
+      new Promise<void>((resolve) => {
+        timer = setTimeout(resolve, Math.max(0, deadline - Date.now()));
+      }),
+    ]);
+    clearTimeout(timer);
+  }
+
+  private async settleInFlight(generation: number): Promise<void> {
+    await Promise.allSettled(
+      [...this.inFlight]
+        .filter((message) => message.generation === generation)
+        .map((message) => message.handling),
+    );
+  }
+
+  private async commitBeforeRevoke(
+    consumer: KafkaJS.Consumer | undefined,
+    generation: number,
+  ): Promise<void> {
+    if (this.reconnecting) return;
+    await this.settleInFlight(generation);
+    await this.commitPendingOffsets(consumer, generation, true);
+  }
+
+  private commitPendingOffsets(
+    consumer: KafkaJS.Consumer | undefined,
+    generation: number,
+    retryOnFailure: boolean,
+  ): Promise<void> {
+    const commit = this.commitQueue.then(async () => {
+      const source = this.pendingOffsets;
+      if (!consumer || generation !== this.generation || source.size === 0) {
+        return;
+      }
+      const offsets = [...source.values()];
+      source.clear();
+      try {
+        await consumer.commitOffsets(offsets);
+      } catch (err) {
+        const restore = retryOnFailure && source === this.pendingOffsets;
+        if (restore) {
+          for (const offset of offsets) {
+            const key = partitionKey(offset.topic, offset.partition);
+            if (!source.has(key)) source.set(key, offset);
+          }
+        }
+        this.logger.warn(
+          `Failed to commit offsets of ${offsets.length} partition(s)${restore ? ", retrying on the next tick" : ""}: ${String(err)}`,
+        );
+      }
+    });
+    this.commitQueue = commit.catch((err) => {
+      this.logger.error(`Offset commit failed: ${String(err)}`);
+    });
+    return this.commitQueue;
+  }
+
+  private releasePartitions(keys: string[]): number {
+    const released = new Set(keys);
+    let dropped = 0;
+    for (const key of released) {
+      this.partitionEpochs.delete(key);
+      this.revokingPartitions.delete(key);
+      if (this.pendingOffsets.delete(key)) dropped += 1;
+    }
+    for (const failure of this.failureCounts.keys()) {
+      if (released.has(failure.slice(0, failure.lastIndexOf(":")))) {
+        this.failureCounts.delete(failure);
+      }
+    }
+    return dropped;
+  }
+
+  private resetPartitions(): void {
+    this.pendingOffsets = new Map();
+    this.failureCounts.clear();
+    this.partitionEpochs.clear();
+    this.revokingPartitions.clear();
   }
 
   private async disconnectClients(timeoutMs?: number): Promise<void> {
@@ -481,7 +622,31 @@ export class KafkaStrategy
   private async processMessage(
     payload: KafkaJS.EachMessagePayload,
   ): Promise<boolean> {
-    if (this.rebalancing) return false;
+    const key = partitionKey(payload.topic, payload.partition);
+    const epoch = this.partitionEpochs.get(key);
+    if (
+      this.closed ||
+      epoch === undefined ||
+      this.revokingPartitions.has(key)
+    ) {
+      return false;
+    }
+    const message: InFlightMessage = {
+      generation: this.generation,
+      handling: this.handleMessage(payload, epoch),
+    };
+    this.inFlight.add(message);
+    try {
+      return await message.handling;
+    } finally {
+      this.inFlight.delete(message);
+    }
+  }
+
+  private async handleMessage(
+    payload: KafkaJS.EachMessagePayload,
+    epoch: number,
+  ): Promise<boolean> {
     const generation = this.generation;
     const { topic, partition, message, pause } = payload;
     const headers = "headers" in message ? message.headers : undefined;
@@ -499,6 +664,7 @@ export class KafkaStrategy
         headers,
         pause,
         generation,
+        epoch,
       );
     } else {
       await this.handleRpcMessage(
@@ -510,6 +676,7 @@ export class KafkaStrategy
         replyTopic,
         headersMap.get(KafkaHeaders.REPLY_PARTITION),
         generation,
+        epoch,
       );
       return generation === this.generation;
     }
@@ -556,6 +723,7 @@ export class KafkaStrategy
     headers: KafkaJS.IHeaders | undefined,
     pause: () => () => void,
     generation: number,
+    epoch: number,
   ): Promise<boolean> {
     const overrides = this.getRetryOverrides(topic);
     const strategy =
@@ -593,7 +761,7 @@ export class KafkaStrategy
 
     if (nackState === null) {
       this.failureCounts.delete(key);
-      this.storeOffset(topic, partition, message.offset);
+      this.storeOffset(topic, partition, message.offset, epoch);
       return true;
     }
 
@@ -610,7 +778,7 @@ export class KafkaStrategy
         overrides?.deadLetterTopic,
       );
       this.failureCounts.delete(key);
-      this.storeOffset(topic, partition, message.offset);
+      this.storeOffset(topic, partition, message.offset, epoch);
       return true;
     }
 
@@ -670,6 +838,7 @@ export class KafkaStrategy
     replyTopic: string,
     replyPartition: string | undefined,
     generation: number,
+    epoch: number,
   ): Promise<void> {
     const nack = () => {};
     const ctx = new KafkaContext(
@@ -685,7 +854,7 @@ export class KafkaStrategy
 
     if (!handler) {
       await publish({ err: NO_MESSAGE_HANDLER });
-      this.storeOffset(topic, partition, message.offset);
+      this.storeOffset(topic, partition, message.offset, epoch);
       return;
     }
 
@@ -701,7 +870,7 @@ export class KafkaStrategy
       );
       if (generation !== this.generation) return;
       this.send(replay$, publish);
-      this.storeOffset(topic, partition, message.offset);
+      this.storeOffset(topic, partition, message.offset, epoch);
     } catch (err) {
       if (generation !== this.generation) return;
       this.logger.error(err);
@@ -709,8 +878,20 @@ export class KafkaStrategy
     }
   }
 
-  private storeOffset(topic: string, partition: number, offset: string): void {
-    this.pendingOffsets.set(`${topic}:${partition}`, {
+  private storeOffset(
+    topic: string,
+    partition: number,
+    offset: string,
+    epoch: number,
+  ): void {
+    const key = partitionKey(topic, partition);
+    if (this.partitionEpochs.get(key) !== epoch) {
+      this.logger.warn(
+        `Not storing offset ${offset} of "${topic}" partition=${partition}: the partition was released while the message was handled, it will be delivered again`,
+      );
+      return;
+    }
+    this.pendingOffsets.set(key, {
       topic,
       partition,
       offset: String(Number(offset) + 1),
