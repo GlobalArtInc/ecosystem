@@ -41,7 +41,7 @@
     "@types/passport": "^1.0.17",
     "prettier": "3.10.3",
     "ts-node": "^10.9.2",
-    "tsdown": "0.23.11",
+    "tsdown": "0.23.12",
     "typescript": "^7.0.2"
   },
   "dependencies": {
